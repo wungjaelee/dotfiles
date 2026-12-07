@@ -51,6 +51,17 @@ return {
   {
     'sindrets/diffview.nvim',
     cmd = { 'DiffviewOpen', 'DiffviewClose', 'DiffviewFileHistory' },
+    opts = {
+      keymaps = {
+        -- Enter comments on the line / selection, like clankview. `view` maps only the
+        -- diff panes, so the file panel keeps Enter = open file and normal buffers keep
+        -- Enter = move down.
+        view = {
+          { 'n', '<cr>', function() require('review').comment() end, { desc = 'Review: add/edit comment' } },
+          { 'x', '<cr>', function() require('review').comment() end, { desc = 'Review: comment on selection' } },
+        },
+      },
+    },
     keys = {
       {
         '<leader>gv',
@@ -59,15 +70,13 @@ return {
           -- the merge-base as a single rev instead - that keeps the working tree side editable.
           -- Always compare against main (like the `gd` zsh function), falling back to
           -- master for repos that still use it. Doesn't depend on a tracking branch.
-          for _, base in ipairs({ 'main', 'master' }) do
-            local merge_base = vim.fn.systemlist({ 'git', 'merge-base', base, 'HEAD' })[1]
-            if vim.v.shell_error == 0 and merge_base and merge_base ~= '' then
-              -- -uno: skip the untracked-files scan, which takes minutes in the monorepo.
-              vim.cmd('DiffviewOpen ' .. merge_base .. ' --untracked-files=no')
-              return
-            end
+          local merge_base = require('review').merge_base()
+          if not merge_base then
+            vim.notify('Neither main nor master found to compare against', vim.log.levels.ERROR)
+            return
           end
-          vim.notify('Neither main nor master found to compare against', vim.log.levels.ERROR)
+          -- -uno: skip the untracked-files scan, which takes minutes in the monorepo.
+          vim.cmd('DiffviewOpen ' .. merge_base .. ' --untracked-files=no')
         end,
         desc = 'Diffview vs main',
       },
