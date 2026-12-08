@@ -51,7 +51,14 @@ return {
   {
     'sindrets/diffview.nvim',
     cmd = { 'DiffviewOpen', 'DiffviewClose', 'DiffviewFileHistory' },
+    config = function(_, opts)
+      require('diffview').setup(opts)
+      require('review_history').setup() -- commit header + folder tree in the <leader>gl panel
+    end,
     opts = {
+      -- commit list for <leader>gl: left side like the <leader>gv file panel (default is a
+      -- short bottom strip), wide enough to read commit subjects
+      file_history_panel = { win_config = { position = 'left', width = 50 } },
       keymaps = {
         -- Enter comments on the line / selection, like clankview. `view` maps only the
         -- diff panes, so the file panel keeps Enter = open file and normal buffers keep
@@ -79,6 +86,19 @@ return {
           vim.cmd('DiffviewOpen ' .. merge_base .. ' --untracked-files=no')
         end,
         desc = 'Diffview vs main',
+      },
+      {
+        '<leader>gl',
+        function()
+          -- One entry per commit since main (or master); open a commit to review just its diff.
+          local merge_base = require('review').merge_base()
+          if not merge_base then
+            vim.notify('Neither main nor master found to compare against', vim.log.levels.ERROR)
+            return
+          end
+          vim.cmd('DiffviewFileHistory --range=' .. merge_base .. '..HEAD')
+        end,
+        desc = 'Review commit by commit (since main)',
       },
       {
         '<leader>gh',

@@ -47,12 +47,35 @@ local function realpath(p) return vim.uv.fs_realpath(p) or p end
 -- What a buffer is in terms of the review: repo root, repo-relative path, and which side of
 -- the diff it shows. Returns nil for buffers that aren't files in a git repo.
 local ctx_cache = {}
+
+-- In Diffview's per-commit view (:DiffviewFileHistory) both panes are read-only copies of
+-- the file at a revision. Ask the view which commit is open: its current file knows the
+-- parent (revs.a) and the commit (revs.b), which tells us which pane `rev` belongs to.
+local function history_ctx(rev)
+  local lib = package.loaded['diffview.lib']
+  local view = lib and lib.get_current_view()
+  local panel = view and view.panel
+  if not (panel and panel.entries and type(panel.cur_file) == 'function') then return nil end
+  local f = panel:cur_file()
+  local a, b = f and f.revs and f.revs.a and f.revs.a.commit, f and f.revs and f.revs.b and f.revs.b.commit
+  if not (a and b) then return nil end
+  if b:sub(1, #rev) == rev then return { side = 'new', commit = b, base = a } end
+  if a:sub(1, #rev) == rev then return { side = 'old', commit = b, base = a } end
+end
+
 local function resolve(buf)
   local name = vim.api.nvim_buf_get_name(buf)
   if name == '' then return nil end
-  -- Diffview's left-hand pane: diffview:///<root>/.git/<rev>/<path>
-  local root, path = name:match('^diffview://(.-)/%.git/[^/]+/(.*)$')
-  if root then return { root = realpath(root), path = path, side = 'old' } end
+  -- Diffview blob pane: diffview:///<root>/.git/<rev>/<path>
+  local root, rev, path = name:match('^diffview://(.-)/%.git/([^/]+)/(.*)$')
+  if root then
+    local h = history_ctx(rev)
+    if h then
+      return { root = realpath(root), path = path, side = h.side, commit = h.commit, base = h.base }
+    end
+    -- whole-branch view: the blob is the merge-base side, i.e. the old side
+    return { root = realpath(root), path = path, side = 'old' }
+  end
   if name:match('^%a[%w+.-]*://') or vim.bo[buf].buftype ~= '' then return nil end
   local hit = ctx_cache[name]
   if hit then return hit end
@@ -113,6 +136,8 @@ function M.markdown(st)
     for _, c in ipairs(st.inline) do
       local first, last = c.lines[1].n, c.lines[#c.lines].n
       local where = #c.lines == 1 and ('line %d'):format(first) or ('lines %d-%d'):format(first, last)
+      -- comments made in a per-commit view say which commit they belong to
+      if c.commit then where = where .. ', commit ' .. c.commit:sub(1, 7) end
       out = out .. ('\n### `%s` (%s)\n'):format(c.file, where) .. '```diff\n'
       for _, l in ipairs(c.lines) do
         out = out .. l.kind .. l.text .. '\n'
@@ -125,10 +150,18 @@ end
 
 -- ── Line classification ───────────────────────────────────────────────────────
 
-local function parse_hunks(root, path)
-  local base = M.merge_base(root)
-  if not base then return nil, 'no main/master branch to diff against' end
-  local out = git(root, { 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', base, '--', path })
+-- Hunks of `path` for the diff being reviewed: parent..commit for a per-commit view,
+-- otherwise merge-base..working tree.
+local function parse_hunks(root, path, from, to)
+  local args = { 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames' }
+  if from and to then
+    vim.list_extend(args, { from, to, '--', path })
+  else
+    local base = M.merge_base(root)
+    if not base then return nil, 'no main/master branch to diff against' end
+    vim.list_extend(args, { base, '--', path })
+  end
+  local out = git(root, args)
   if not out then return nil, 'git diff failed' end
   local hunks = {}
   for _, l in ipairs(out) do
@@ -164,7 +197,7 @@ local function line_info(hunks, side, L)
 end
 
 function M.classify(ctx, buf, s, e)
-  local hunks, err = parse_hunks(ctx.root, ctx.path)
+  local hunks, err = parse_hunks(ctx.root, ctx.path, ctx.base, ctx.commit)
   if not hunks then return nil, err end
   local text = vim.api.nvim_buf_get_lines(buf, s - 1, e, false)
   local lines = {}
@@ -186,7 +219,7 @@ function M.refresh()
     if ctx then
       local st = load_state(ctx.root)
       for _, c in ipairs(st.inline) do
-        if c.file == ctx.path and c.side == ctx.side then
+        if c.file == ctx.path and c.side == ctx.side and c.commit == ctx.commit then
           local preview = (c.body:match('[^\n]*') or ''):sub(1, 70)
           for l = c.s, c.e do
             pcall(vim.api.nvim_buf_set_extmark, buf, ns, l - 1, 0, {
@@ -249,7 +282,7 @@ end
 local function find(st, ctx, s, e)
   local covering
   for i, c in ipairs(st.inline) do
-    if c.file == ctx.path and c.side == ctx.side then
+    if c.file == ctx.path and c.side == ctx.side and c.commit == ctx.commit then
       if c.s == s and c.e == e then return i end
       if s == e and c.s <= s and s <= c.e then covering = covering or i end
     end
@@ -287,6 +320,7 @@ function M.comment()
   end
 
   local title = ('%s:%s'):format(ctx.path, s == e and s or (s .. '-' .. e))
+  if ctx.commit then title = title .. ' @' .. ctx.commit:sub(1, 7) end
   open_editor(title, existing and existing.body or '', function(body)
     local st2, path = load_state(ctx.root)
     local i = find(st2, ctx, s, e)
@@ -299,7 +333,9 @@ function M.comment()
       st2.inline[i].body = body
       vim.notify('Review: comment updated')
     else
-      st2.inline[#st2.inline + 1] = { file = ctx.path, side = ctx.side, s = s, e = e, lines = lines, body = body }
+      st2.inline[#st2.inline + 1] = {
+        file = ctx.path, side = ctx.side, commit = ctx.commit, s = s, e = e, lines = lines, body = body,
+      }
       vim.notify('Review: comment added')
     end
     save_state(st2, path)
