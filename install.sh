@@ -22,13 +22,26 @@ NC='\033[0m' # no color
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 print_step() { echo "  → $1"; }
-print_warn()  { echo -e "  ${YELLOW}⚠ $1${NC}"; }
+WARNINGS=()
+# Warnings are also collected and replayed in a summary at the end, since they
+# otherwise get buried in the middle of apt/curl output.
+print_warn()  { echo -e "  ${YELLOW}⚠ $1${NC}"; WARNINGS+=("$1"); }
 print_error() { echo -e "  ${RED}✖ $1${NC}"; }
 
 confirm() {
   read -r -p "$1 [y/N] " response
   [[ "$response" =~ ^[Yy]$ ]]
 }
+
+# Per-run scratch dir for downloads, so a failed install can't leave archives in
+# the cwd. Removed on exit.
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# User-level install dirs (herdr, pyright, spr, git-branchless). Put on PATH now so
+# the "already installed" checks below see them and installers don't warn about it.
+# zsh/.zshrc does the same for interactive shells.
+export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
 
 link_agent_file() {
   local src="$1"
@@ -81,14 +94,14 @@ if [[ "$OS" == "Darwin" ]]; then
 elif [[ "$OS" == "Linux" ]]; then
   print_step "Installing packages from Aptfile..."
   sudo apt-get update -qq
-  sudo apt-get install -y $(grep -v '^\s*#' "$DOTFILES_DIR/Aptfile" | tr '\n' ' ')
+  sudo apt-get install -y -qq $(grep -v '^\s*#' "$DOTFILES_DIR/Aptfile" | tr '\n' ' ')
 
   # gh — not in apt, install via official script
   if ! command -v gh &>/dev/null; then
     print_step "Installing gh..."
-    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list
-    sudo apt-get update -qq && sudo apt-get install -y gh
+    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg status=none
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+    sudo apt-get update -qq && sudo apt-get install -y -qq gh
   else
     print_step "gh already installed, skipping."
   fi
@@ -96,7 +109,12 @@ elif [[ "$OS" == "Linux" ]]; then
   # starship — not in apt, install via official script
   if ! command -v starship &>/dev/null; then
     print_step "Installing starship..."
-    curl -sS https://starship.rs/install.sh | sh -s -- --yes
+    # The installer prints setup steps for every shell; we only use zsh and
+    # zsh/.zshrc already inits starship, so show its output only on failure.
+    if ! starship_out="$(curl -fsSL https://starship.rs/install.sh | sh -s -- --yes 2>&1)"; then
+      echo "$starship_out"
+      print_warn "starship install failed, skipping."
+    fi
   else
     print_step "starship already installed, skipping."
   fi
@@ -125,10 +143,10 @@ elif [[ "$OS" == "Linux" ]]; then
   if ! command -v pet &>/dev/null; then
     print_step "Installing pet..."
     pet_version=$(curl -fsSL https://api.github.com/repos/knqyf263/pet/releases/latest | grep '"tag_name"' | cut -d'"' -f4)
-    curl -LO "https://github.com/knqyf263/pet/releases/download/${pet_version}/pet_${pet_version#v}_linux_amd64.tar.gz"
-    tar xzf "pet_${pet_version#v}_linux_amd64.tar.gz" pet
-    sudo mv pet /usr/local/bin/pet
-    rm "pet_${pet_version#v}_linux_amd64.tar.gz"
+    pet_tar="pet_${pet_version#v}_linux_amd64.tar.gz"
+    curl -fsSL -o "$TMP_DIR/$pet_tar" "https://github.com/knqyf263/pet/releases/download/${pet_version}/${pet_tar}"
+    tar xzf "$TMP_DIR/$pet_tar" -C "$TMP_DIR" pet
+    sudo mv "$TMP_DIR/pet" /usr/local/bin/pet
   else
     print_step "pet already installed, skipping."
   fi
@@ -138,11 +156,10 @@ elif [[ "$OS" == "Linux" ]]; then
   # trails the gnu build's requirement).
   if ! command -v yazi &>/dev/null; then
     print_step "Installing yazi..."
-    curl -LO https://github.com/sxyazi/yazi/releases/latest/download/yazi-x86_64-unknown-linux-musl.zip
-    unzip yazi-x86_64-unknown-linux-musl.zip
-    sudo mv yazi-x86_64-unknown-linux-musl/yazi /usr/local/bin/yazi
-    sudo mv yazi-x86_64-unknown-linux-musl/ya /usr/local/bin/ya
-    rm -rf yazi-x86_64-unknown-linux-musl yazi-x86_64-unknown-linux-musl.zip
+    curl -fsSL -o "$TMP_DIR/yazi.zip" https://github.com/sxyazi/yazi/releases/latest/download/yazi-x86_64-unknown-linux-musl.zip
+    unzip -q "$TMP_DIR/yazi.zip" -d "$TMP_DIR"
+    sudo mv "$TMP_DIR/yazi-x86_64-unknown-linux-musl/yazi" /usr/local/bin/yazi
+    sudo mv "$TMP_DIR/yazi-x86_64-unknown-linux-musl/ya" /usr/local/bin/ya
   else
     print_step "yazi already installed, skipping."
   fi
@@ -150,20 +167,26 @@ elif [[ "$OS" == "Linux" ]]; then
   # neovim — apt ships old versions, use latest stable binary from GitHub
   if ! command -v nvim &>/dev/null; then
     print_step "Installing neovim..."
-    curl -LO https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz
-    tar xzf nvim-linux-x86_64.tar.gz
-    sudo mv nvim-linux-x86_64 /opt/nvim
+    curl -fsSL -o "$TMP_DIR/nvim.tar.gz" https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz
+    tar xzf "$TMP_DIR/nvim.tar.gz" -C "$TMP_DIR"
+    sudo mv "$TMP_DIR/nvim-linux-x86_64" /opt/nvim
     sudo ln -s /opt/nvim/bin/nvim /usr/local/bin/nvim
-    rm nvim-linux-x86_64.tar.gz
   else
     print_step "neovim already installed, skipping."
   fi
 
-  # pyright — Python language server, not in apt, installed via npm. sudo makes npm
-  # read /root/.npmrc, so pass ours for the Uber registry auth; non-fatal (set -e).
+  # pyright — Python language server, not in apt, installed via npm. Uses whatever
+  # npm is already on PATH (nvm, devpod image, ...) with a user-level prefix, so no
+  # sudo and npm reads our own ~/.npmrc (Uber registry auth). Non-fatal (set -e).
   if ! command -v pyright &>/dev/null; then
     print_step "Installing pyright..."
-    sudo npm install -g --userconfig "$HOME/.npmrc" pyright || print_warn "pyright install failed, skipping."
+    if ! command -v npm &>/dev/null; then
+      print_warn "pyright: npm not found on PATH, skipping."
+    elif ! npm view pyright version &>/dev/null; then
+      print_warn "pyright: can't reach the npm registry ($(npm config get registry)); check the auth in ~/.npmrc, then re-run."
+    elif ! npm install -g --silent --prefix "$HOME/.local" pyright; then
+      print_warn "pyright install failed, skipping."
+    fi
   else
     print_step "pyright already installed, skipping."
   fi
@@ -178,7 +201,7 @@ elif [[ "$OS" == "Linux" ]]; then
       print_step "Installing google-chrome..."
       chrome_deb="$(mktemp --suffix=.deb)"
       if ! { curl -fsSL -o "$chrome_deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
-             && sudo apt-get install -y "$chrome_deb"; }; then
+             && sudo apt-get install -y -qq "$chrome_deb"; }; then
         print_warn "google-chrome install failed, continuing."
       fi
       rm -f "$chrome_deb"
@@ -306,4 +329,9 @@ else
 fi
 
 echo ""
+if (( ${#WARNINGS[@]} )); then
+  print_warn "${#WARNINGS[@]} step(s) had problems:"
+  for w in "${WARNINGS[@]}"; do echo -e "    ${YELLOW}-${NC} $w"; done
+  echo ""
+fi
 echo "Done. Run source ~/.zshrc for changes to take effect."
